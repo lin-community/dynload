@@ -1,0 +1,617 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.ffi
+import std.os
+import std.testing
+
+// --- Test Helpers ---
+
+@When(BuildTarget.OS == .Windows)
+fun HostSystemLibraryPath() -> String {
+	"kernel32.dll"
+}
+
+@When(BuildTarget.OS == .MacOS)
+fun HostSystemLibraryPath() -> String {
+	"/usr/lib/libSystem.B.dylib"
+}
+
+@When(BuildTarget.OS != .Windows && BuildTarget.OS != .MacOS)
+fun HostSystemLibraryPath() -> String {
+	"libc.so.6"
+}
+
+@When(BuildTarget.OS == .Windows)
+fun HostPrimarySymbolName() -> String {
+	"GetCurrentProcessId"
+}
+
+@When(BuildTarget.OS != .Windows)
+fun HostPrimarySymbolName() -> String {
+	"strlen"
+}
+
+@When(BuildTarget.OS == .Windows)
+fun HostSecondarySymbolName() -> String {
+	"GetTickCount"
+}
+
+@When(BuildTarget.OS != .Windows)
+fun HostSecondarySymbolName() -> String {
+	"malloc"
+}
+
+fun PrimarySymbolWorks(sym: DynSymbol) -> Bool {
+	if HostOsName() == "windows" {
+		let getPid = sym.AsFunc[() -> U32]()
+		let pid = unsafe { getPid.Call() }
+		return pid > 0u32
+	}
+	let strlenFn = sym.AsFunc[(*U8) -> USize]()
+	let cstr = unsafe ffi.ToCString("dynload")
+	defer {
+		unsafe ffi.Free(cstr as *ffi.CVoid)
+	}
+	let length = unsafe { strlenFn.Call(cstr) }
+	length == 7usize
+}
+
+fun RestoreEnv(name: String, previous: ?String) {
+	match previous {
+		.Some(v) => {
+			_ = os.SetEnv(name, v)
+		}
+		.None => {
+			_ = os.UnsetEnv(name)
+		}
+	}
+}
+
+struct ProbeState {
+	path: String
+	primary: DynSymbol
+	secondary: DynSymbol
+}
+
+struct ProbeCapture {
+	opened: List[DynHandle]
+	attempts: I64
+	seenPrevious: I64
+}
+
+struct ProbeCounter {
+	value: I64
+}
+
+fun ResolveProbeState(handle: DynHandle, path: String) -> ProbeState ! DynError {
+	// Resolve ALL required symbols before returning; any failure aborts publication.
+	let primary = try Sym(handle, HostPrimarySymbolName())
+	let secondary = try Sym(handle, HostSecondarySymbolName())
+	.Ok(ProbeState{ path: path; primary: primary; secondary: secondary })
+}
+
+fun LockWorker(lock: LoaderLock, counter: ^ProbeCounter, iters: I64) -> I64 {
+	var j: I64 = 0
+	for j < iters {
+		lock.With(() => {
+			counter.value = counter.value + 1
+		})
+		j += 1
+	}
+	1
+}
+
+fun ConcurrentRegistryWorker(registry: SafeRegistry[ProbeState], id: I64, iters: I64) -> Bool {
+	let lib = HostSystemLibraryPath()
+	let missing = "__lin_dynload_missing_concurrent__.dylib"
+	let lane = id % 5
+	var i: I64 = 0
+	for i < iters {
+		if lane == 0 {
+			match registry.LoadFrom(lib, ResolveProbeState) {
+				.Ok(state) => {
+					if !PrimarySymbolWorks(state.primary) { return false }
+				}
+				.Err(_) => return false
+			}
+		} else if lane == 1 {
+			match registry.LoadFrom(missing, ResolveProbeState) {
+				.Ok(_) => return false
+				.Err(e) => {
+					if e.kind != DynErrorKind.OpenFailed { return false }
+				}
+			}
+		} else if lane == 2 {
+			let capture = box ProbeCapture{ opened: List[DynHandle].New(); attempts: 0; seenPrevious: 0 }
+			let failing: (DynHandle, String) -> ProbeState ! DynError = (handle, path) => {
+				capture.opened.Push(handle)
+				let primary = try Sym(handle, HostPrimarySymbolName())
+				let missingSym = try Sym(handle, "__lin_dynload_missing_symbol_xyz__")
+				.Ok(ProbeState{ path: path; primary: primary; secondary: missingSym })
+			}
+			match registry.LoadFrom(lib, failing) {
+				.Ok(_) => return false
+				.Err(e) => {
+					if e.kind != DynErrorKind.SymbolNotFound { return false }
+				}
+			}
+			if capture.opened.Len() != 1 { return false }
+			match Sym(capture.opened[0], HostPrimarySymbolName()) {
+				.Ok(_) => return false
+				.Err(e) => {
+					if e.kind != DynErrorKind.Closed { return false }
+				}
+			}
+		} else if lane == 3 {
+			if !registry.IsLoaded() { return false }
+			match registry.Current() {
+				.Some(state) => {
+					if !PrimarySymbolWorks(state.primary) { return false }
+				}
+				.None => return false
+			}
+			if registry.CurrentPath().Len() == 0 { return false }
+			if registry.RetiredCount() < 0 { return false }
+		} else {
+			let candidates: List[String] = [missing, lib]
+			match registry.LoadCandidates(candidates, ResolveProbeState) {
+				.Ok(state) => {
+					if !PrimarySymbolWorks(state.primary) { return false }
+				}
+				.Err(_) => return false
+			}
+			let empty: List[String] = []
+			match registry.LoadCandidates(empty, ResolveProbeState) {
+				.Ok(_) => return false
+				.Err(e) => {
+					if e.kind != DynErrorKind.NoCandidates { return false }
+				}
+			}
+		}
+		i += 1
+	}
+	true
+}
+
+// --- Tests ---
+
+@Test
+fun TestVersionAndErrorFormatting(t: ^testing.Test) {
+	t.Equal(VERSION, "0.1.0")
+	let osName = HostOsName()
+	t.Assert(osName == "windows" || osName == "macos" || osName == "linux")
+
+	let pathErr = DynError.New(.InvalidPath, "empty path")
+	let pathText = pathErr.ToString()
+	t.Assert(pathText.Contains("invalid path"))
+	t.Assert(pathText.Contains("empty path"))
+	let openErr = DynError.New(.OpenFailed, "")
+	t.Equal(openErr.ToString(), "open failed")
+	t.Equal(DynErrorKind.SymbolNotFound.ToString(), "symbol not found")
+	t.Equal(DynErrorKind.NoCandidates.ToString(), "no candidates")
+}
+
+@Test
+fun TestResolveCandidatesExplicitPathIsExactAndExclusive(t: ^testing.Test) {
+	let envName = "LIN_DYNLOAD_TEST_EXPLICIT"
+	let previous = os.LookupEnv(envName)
+	defer {
+		RestoreEnv(envName, previous)
+	}
+	match os.SetEnv(envName, "/env/ignored.dylib") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("SetEnv failed: " + e.ToString())
+			return
+		}
+	}
+	let defaults: List[String] = ["/default/a.dylib", "/default/b.dylib"]
+	let exact = "/exact path/lib foo.dylib"
+	let resolved = ResolveCandidates(exact, envName, defaults)
+	t.Equal(resolved.Len(), 1)
+	t.Equal(resolved[0], exact)
+	// The explicit path parameter is not rewritten or trimmed.
+	t.Assert(!resolved[0].Contains("ignored"))
+	t.Assert(!resolved[0].Contains("/default/"))
+}
+
+@Test
+fun TestResolveCandidatesEnvDefaultsDedupAndFreshList(t: ^testing.Test) {
+	let envName = "LIN_DYNLOAD_TEST_DEFAULTS"
+	let previous = os.LookupEnv(envName)
+	defer {
+		RestoreEnv(envName, previous)
+	}
+	match os.SetEnv(envName, "/env/first.so") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("SetEnv failed: " + e.ToString())
+			return
+		}
+	}
+	let defaults: List[String] = ["/env/first.so", "", "libfoo.so", "/env/first.so", "libbar.so", "libfoo.so"]
+	let resolved = ResolveCandidates("", envName, defaults)
+	t.Equal(resolved.Len(), 3)
+	t.Equal(resolved[0], "/env/first.so")
+	t.Equal(resolved[1], "libfoo.so")
+	t.Equal(resolved[2], "libbar.so")
+	t.Equal(defaults.Len(), 6)
+
+	// Returned list is fresh: mutating it must not affect later calls or the defaults input.
+	resolved.Push("mutated.so")
+	let again = ResolveCandidates("", envName, defaults)
+	t.Equal(again.Len(), 3)
+	t.Equal(again[2], "libbar.so")
+
+	// Unset env var -> defaults only, deduplicated, empty entries skipped.
+	match os.UnsetEnv(envName) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("UnsetEnv failed: " + e.ToString())
+			return
+		}
+	}
+	let noEnv = ResolveCandidates("", envName, defaults)
+	t.Equal(noEnv.Len(), 3)
+	t.Equal(noEnv[0], "/env/first.so")
+	t.Equal(noEnv[1], "libfoo.so")
+	t.Equal(noEnv[2], "libbar.so")
+
+	// Empty env var name -> defaults only, no process-env lookup.
+	let emptyVarName = ResolveCandidates("", "", defaults)
+	t.Equal(emptyVarName.Len(), 3)
+	t.Equal(emptyVarName[0], "/env/first.so")
+
+	// Set-but-empty env value is treated like unset (not added as a candidate).
+	match os.SetEnv(envName, "") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("SetEnv empty failed: " + e.ToString())
+			return
+		}
+	}
+	let emptyEnv = ResolveCandidates("", envName, defaults)
+	t.Equal(emptyEnv.Len(), 3)
+	t.Equal(emptyEnv[0], "/env/first.so")
+
+	// Empty defaults -> only env value; empty env + empty defaults -> empty list.
+	match os.SetEnv(envName, "/env/only.so") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("SetEnv only failed: " + e.ToString())
+			return
+		}
+	}
+	let noDefaults: List[String] = []
+	let onlyEnv = ResolveCandidates("", envName, noDefaults)
+	t.Equal(onlyEnv.Len(), 1)
+	t.Equal(onlyEnv[0], "/env/only.so")
+	let none = ResolveCandidates("", "", noDefaults)
+	t.Equal(none.Len(), 0)
+
+	// Compatibility helper follows identical semantics.
+	let compat = CandidateLibraryPaths("", envName, defaults)
+	t.Equal(compat.Len(), 4)
+	t.Equal(compat[0], "/env/only.so")
+	t.Equal(compat[1], "/env/first.so")
+	t.Equal(compat[2], "libfoo.so")
+	t.Equal(compat[3], "libbar.so")
+}
+
+@Test
+fun TestOpenSymCloseAndHandleSafety(t: ^testing.Test) {
+	match Open("") {
+		.Ok(_) => t.Fail("Open must reject empty path")
+		.Err(e) => t.Equal(e.kind, DynErrorKind.InvalidPath)
+	}
+	let missing = "__lin_dynload_missing_library__.dylib"
+	match Open(missing) {
+		.Ok(_) => t.Fail("Open must fail for a missing explicit path")
+		.Err(e) => {
+			t.Equal(e.kind, DynErrorKind.OpenFailed)
+			t.Assert(e.message.Contains(missing))
+		}
+	}
+
+	let lib = HostSystemLibraryPath()
+	let handle = match Open(lib) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail("Open host library failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(!handle.IsClosed())
+	t.Assert(handle.IsValid())
+	t.Assert(handle.Raw() != .None)
+
+	let primary = match Sym(handle, HostPrimarySymbolName()) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Sym primary failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(primary.Address() > 0usize)
+	t.Assert(PrimarySymbolWorks(primary))
+	let secondary = match Sym(handle, HostSecondarySymbolName()) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Sym secondary failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(secondary.Address() > 0usize)
+
+	match Sym(handle, "") {
+		.Ok(_) => t.Fail("Sym must reject empty symbol name")
+		.Err(e) => t.Equal(e.kind, DynErrorKind.InvalidSymbol)
+	}
+	match Sym(handle, "__lin_dynload_missing_symbol_xyz__") {
+		.Ok(_) => t.Fail("Sym must fail for a missing symbol")
+		.Err(e) => t.Equal(e.kind, DynErrorKind.SymbolNotFound)
+	}
+
+	// Copies share lifecycle state; Close is idempotent and blocks use of every copy.
+	let copy = handle
+	Close(handle)
+	Close(handle)
+	Close(copy)
+	t.Assert(handle.IsClosed())
+	t.Assert(copy.IsClosed())
+	t.Assert(!handle.IsValid())
+	t.Assert(handle.Raw() == .None)
+	match Sym(copy, HostPrimarySymbolName()) {
+		.Ok(_) => t.Fail("Sym on closed handle must fail")
+		.Err(e) => t.Equal(e.kind, DynErrorKind.Closed)
+	}
+}
+
+@Test
+fun TestLoaderLockWithAndConcurrency(t: ^testing.Test) {
+	let lock = LoaderLock.New()
+	t.Equal(lock.With(() => 41 + 1), 42)
+	t.Equal(lock.With(() => "ok"), "ok")
+	lock.Acquire()
+	lock.Release()
+	t.Equal(lock.With(() => 7), 7)
+
+	let counter = box ProbeCounter{ value: 0 }
+	let tasks: List[Task[I64]] = []
+	var i: I64 = 0
+	for i < 8 {
+		tasks.Push(spawn { LockWorker(lock, counter, 50) })
+		i += 1
+	}
+	for tk in tasks {
+		t.Equal(tk.Join(), 1)
+	}
+	t.Equal(counter.value, 400)
+}
+
+@Test
+fun TestSafeRegistryLifecycleAndSwapRetirement(t: ^testing.Test) {
+	let registry = SafeRegistry[ProbeState].New()
+	t.Assert(!registry.IsLoaded())
+	match registry.Current() {
+		.None => {}
+		.Some(_) => t.Fail("fresh registry must have no current state")
+	}
+	t.Equal(registry.CurrentPath(), "")
+	t.Equal(registry.RetiredCount(), 0)
+
+	let lib = HostSystemLibraryPath()
+	let first = match registry.LoadFrom(lib, ResolveProbeState) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("initial LoadFrom failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(registry.IsLoaded())
+	t.Equal(registry.CurrentPath(), lib)
+	t.Equal(registry.RetiredCount(), 0)
+	t.Equal(first.path, lib)
+	t.Assert(PrimarySymbolWorks(first.primary))
+	t.Assert(first.secondary.Address() > 0usize)
+	match registry.Current() {
+		.Some(s) => t.Assert(PrimarySymbolWorks(s.primary))
+		.None => t.Fail("expected published state after initial load")
+	}
+
+	// Successful replacement opens a fresh handle and retires the old one (never dlclosed).
+	let second = match registry.LoadFrom(lib, ResolveProbeState) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("second LoadFrom failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(registry.RetiredCount(), 1)
+	t.Equal(second.path, lib)
+	t.Assert(PrimarySymbolWorks(second.primary))
+	// Old symbol remains callable after swap, proving the retired handle was not unloaded.
+	t.Assert(PrimarySymbolWorks(first.primary))
+
+	let third = match registry.LoadCandidates([lib], ResolveProbeState) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("third LoadCandidates failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(registry.RetiredCount(), 2)
+	t.Assert(PrimarySymbolWorks(third.primary))
+	t.Assert(PrimarySymbolWorks(first.primary))
+	t.Assert(PrimarySymbolWorks(second.primary))
+}
+
+@Test
+fun TestSafeRegistryMissingPathPreservesState(t: ^testing.Test) {
+	let registry = SafeRegistry[ProbeState].New()
+	let lib = HostSystemLibraryPath()
+	let initial = match registry.LoadFrom(lib, ResolveProbeState) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("initial load failed: " + e.ToString())
+			return
+		}
+	}
+	let beforePath = registry.CurrentPath()
+	let beforeRetired = registry.RetiredCount()
+	let missing = "__lin_dynload_missing_library__.dylib"
+
+	var attempt: I64 = 0
+	for attempt < 2 {
+		match registry.LoadFrom(missing, ResolveProbeState) {
+			.Ok(_) => t.Fail("expected missing explicit path to fail")
+			.Err(e) => {
+				t.Equal(e.kind, DynErrorKind.OpenFailed)
+				t.Assert(e.message.Contains(missing))
+			}
+		}
+		attempt += 1
+	}
+	t.Equal(registry.CurrentPath(), beforePath)
+	t.Equal(registry.RetiredCount(), beforeRetired)
+	match registry.Current() {
+		.Some(s) => t.Assert(PrimarySymbolWorks(s.primary))
+		.None => t.Fail("state lost after failed explicit loads")
+	}
+	t.Assert(PrimarySymbolWorks(initial.primary))
+
+	let empty: List[String] = []
+	match registry.LoadCandidates(empty, ResolveProbeState) {
+		.Ok(_) => t.Fail("expected empty candidates to fail")
+		.Err(e) => t.Equal(e.kind, DynErrorKind.NoCandidates)
+	}
+	t.Equal(registry.CurrentPath(), beforePath)
+	t.Equal(registry.RetiredCount(), beforeRetired)
+}
+
+@Test
+fun TestSafeRegistrySymbolMissClosesFreshHandleOnly(t: ^testing.Test) {
+	let registry = SafeRegistry[ProbeState].New()
+	let lib = HostSystemLibraryPath()
+	let initial = match registry.LoadFrom(lib, ResolveProbeState) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("initial load failed: " + e.ToString())
+			return
+		}
+	}
+	let beforePath = registry.CurrentPath()
+	let beforeRetired = registry.RetiredCount()
+
+	let capture = box ProbeCapture{ opened: List[DynHandle].New(); attempts: 0; seenPrevious: 0 }
+	let failingResolver: (DynHandle, String) -> ProbeState ! DynError = (handle, path) => {
+		capture.attempts = capture.attempts + 1
+		capture.opened.Push(handle)
+		let primary = try Sym(handle, HostPrimarySymbolName())
+		let missingSym = try Sym(handle, "__lin_dynload_missing_symbol_xyz__")
+		.Ok(ProbeState{ path: path; primary: primary; secondary: missingSym })
+	}
+
+	var round: I64 = 0
+	for round < 2 {
+		match registry.LoadFrom(lib, failingResolver) {
+			.Ok(_) => t.Fail("expected symbol miss resolver to fail")
+			.Err(e) => t.Equal(e.kind, DynErrorKind.SymbolNotFound)
+		}
+		t.Equal(capture.attempts, round + 1)
+		t.Equal(capture.opened.Len(), round + 1)
+		let fresh = capture.opened[round]
+		t.Assert(fresh.IsClosed())
+		match Sym(fresh, HostPrimarySymbolName()) {
+			.Ok(_) => t.Fail("failed fresh handle must be closed")
+			.Err(e) => t.Equal(e.kind, DynErrorKind.Closed)
+		}
+		t.Equal(registry.CurrentPath(), beforePath)
+		t.Equal(registry.RetiredCount(), beforeRetired)
+		match registry.Current() {
+			.Some(s) => t.Assert(PrimarySymbolWorks(s.primary))
+			.None => t.Fail("existing state lost after resolver failure")
+		}
+		t.Assert(PrimarySymbolWorks(initial.primary))
+		round += 1
+	}
+}
+
+@Test
+fun TestSafeRegistryFallbackAndReentrantResolver(t: ^testing.Test) {
+	let registry = SafeRegistry[ProbeState].New()
+	let lib = HostSystemLibraryPath()
+	let missing = "__lin_dynload_missing_candidate__.dylib"
+	let capture = box ProbeCapture{ opened: List[DynHandle].New(); attempts: 0; seenPrevious: 0 }
+	// Resolver reads Current() while a load is in progress: SafeRegistry must not hold its lock
+	// across the callback, otherwise this would deadlock.
+	let resolver: (DynHandle, String) -> ProbeState ! DynError = (handle, path) => {
+		capture.attempts = capture.attempts + 1
+		capture.opened.Push(handle)
+		match registry.Current() {
+			.Some(_) => {
+				capture.seenPrevious = capture.seenPrevious + 1
+			}
+			.None => {}
+		}
+		ResolveProbeState(handle, path)
+	}
+	let candidates: List[String] = [missing, lib, lib]
+	let first = match registry.LoadCandidates(candidates, resolver) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("candidate fallback load failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(capture.attempts, 1)
+	t.Equal(capture.seenPrevious, 0)
+	t.Equal(registry.CurrentPath(), lib)
+	t.Equal(registry.RetiredCount(), 0)
+	t.Assert(PrimarySymbolWorks(first.primary))
+
+	let second = match registry.LoadCandidates(candidates, resolver) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("second candidate fallback load failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(capture.attempts, 2)
+	t.Equal(capture.seenPrevious, 1)
+	t.Equal(registry.CurrentPath(), lib)
+	t.Equal(registry.RetiredCount(), 1)
+	t.Assert(PrimarySymbolWorks(second.primary))
+	t.Assert(PrimarySymbolWorks(first.primary))
+}
+
+@Test
+fun TestSafeRegistryConcurrentMixedOperationsRaceSafe(t: ^testing.Test) {
+	let registry = SafeRegistry[ProbeState].New()
+	let lib = HostSystemLibraryPath()
+	match registry.LoadFrom(lib, ResolveProbeState) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("initial load failed: " + e.ToString())
+			return
+		}
+	}
+	let tasks: List[Task[Bool]] = []
+	var i: I64 = 0
+	for i < 8 {
+		let id = i
+		let reg = registry
+		tasks.Push(spawn { ConcurrentRegistryWorker(reg, id, 12) })
+		i += 1
+	}
+	for tk in tasks {
+		t.Assert(tk.Join())
+	}
+	t.Assert(registry.IsLoaded())
+	t.Equal(registry.CurrentPath(), lib)
+	t.Assert(registry.RetiredCount() > 0)
+	match registry.Current() {
+		.Some(state) => t.Assert(PrimarySymbolWorks(state.primary))
+		.None => t.Fail("registry lost current state after concurrent loads")
+	}
+}

@@ -1,0 +1,550 @@
+//! Cross-platform safe dynamic library loading foundation.
+//!
+//! This package is an FFI boundary by design: it wraps the native
+//! `dlopen`/`dlsym`/`dlclose` (Unix/macOS) and `LoadLibraryA`/`GetProcAddress`/`FreeLibrary`
+//! (Windows) calls through `std.ffi`, and provides the loader hardening primitives shared by
+//! Lin FFI packages:
+//!
+//! - `ResolveCandidates`: exact explicit path or env-var + ordered deduplicated defaults.
+//! - `LoaderLock`: `Channel[Bool]` seeded-token semaphore (no atomic spinlock).
+//! - `SafeRegistry[T]`: resolve-all-symbols-before-publish registry with atomic swap,
+//!   failed-fresh-handle cleanup, and process-lifetime retired handles.
+//! - `Open` / `Sym` / `Close`: thin idempotent native wrappers with a closed-state handle.
+
+import std.ffi
+import std.os
+
+/// Package version.
+pub const VERSION: String = "0.1.0"
+
+// --- Errors ---
+
+/// Classification of errors returned by the dynamic loader.
+pub enum DynErrorKind {
+	/// Path or symbol name was empty or contained a NUL byte.
+	InvalidPath
+	/// Library symbol name was empty or contained a NUL byte.
+	InvalidSymbol
+	/// Native `dlopen` / `LoadLibraryA` failed to open the library.
+	OpenFailed
+	/// Library opened but the requested symbol could not be resolved.
+	SymbolNotFound
+	/// Operation was attempted on a handle that has already been closed.
+	Closed
+	/// No candidate paths were supplied to a registry load call.
+	NoCandidates
+}
+
+def DynErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidPath => "invalid path"
+			.InvalidSymbol => "invalid symbol"
+			.OpenFailed => "open failed"
+			.SymbolNotFound => "symbol not found"
+			.Closed => "handle closed"
+			.NoCandidates => "no candidates"
+		}
+	}
+}
+
+/// Structured dynamic loader error with machine-readable kind and diagnostic message.
+pub struct DynError {
+	pub kind: DynErrorKind
+	pub message: String
+}
+
+def DynError {
+	/// Constructs an error with classification `kind` and diagnostic `message`.
+	pub fun New(kind: DynErrorKind, message: String) -> DynError {
+		DynError{ kind: kind; message: message }
+	}
+}
+
+def DynError: ToString {
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return self.kind.ToString() }
+		self.kind.ToString() + ": " + self.message
+	}
+}
+
+/// Returns the normalized host OS identifier (`"windows"`, `"macos"`, or `"linux"`).
+@When(BuildTarget.OS == .Windows)
+pub fun HostOsName() -> String {
+	"windows"
+}
+
+@When(BuildTarget.OS == .MacOS)
+pub fun HostOsName() -> String {
+	"macos"
+}
+
+@When(BuildTarget.OS != .Windows && BuildTarget.OS != .MacOS)
+pub fun HostOsName() -> String {
+	"linux"
+}
+
+// --- Candidate Path Resolution ---
+
+fun HasNulByte(s: String) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == 0 { return true }
+		i += 1
+	}
+	false
+}
+
+fun AppendUniqueCandidate(out: List[String], item: String) {
+	if item.Len() == 0 { return }
+	for existing in out {
+		if existing == item { return }
+	}
+	out.Push(item)
+}
+
+/// Resolves ordered dynamic library candidate paths.
+///
+/// - When `explicitPath` is non-empty, returns **only** `[explicitPath]` (exact, no env/default
+///   fallback). The explicit path is never rewritten.
+/// - Otherwise, looks up environment variable **`envVar`** (this parameter is the variable
+///   NAME, not an environment value) via `std.os.LookupEnv`. If set and non-empty, its value is
+///   added first, followed by non-empty entries from `defaultNames`.
+/// - Duplicates are removed preserving first-seen order; empty entries are skipped.
+/// - Always returns a freshly allocated `List[String]` (mutating it never affects other calls).
+pub fun ResolveCandidates(explicitPath: String, envVar: String, defaultNames: List[String]) -> List[String] {
+	let out: List[String] = []
+	if explicitPath.Len() > 0 {
+		out.Push(explicitPath)
+		return out
+	}
+	if envVar.Len() > 0 {
+		match os.LookupEnv(envVar) {
+			.Some(value) => AppendUniqueCandidate(out, value)
+			.None => {}
+		}
+	}
+	for name in defaultNames {
+		AppendUniqueCandidate(out, name)
+	}
+	out
+}
+
+/// Compatibility helper returning the ordered search candidates for `explicitPath`,
+/// environment variable name `envVar`, and platform default library `names`.
+pub fun CandidateLibraryPaths(explicitPath: String, envVar: String, names: List[String]) -> List[String] {
+	ResolveCandidates(explicitPath, envVar, names)
+}
+
+// --- Platform Dynamic Library Primitives ---
+
+@When(BuildTarget.OS == .Windows)
+@Extern("LoadLibraryA", lib: "kernel32")
+fun win_load_library(name: *U8) -> ?*ffi.CVoid
+
+@When(BuildTarget.OS == .Windows)
+@Extern("GetProcAddress", lib: "kernel32")
+fun win_get_proc_address(handle: *ffi.CVoid, name: *U8) -> ?*ffi.CVoid
+
+@When(BuildTarget.OS == .Windows)
+@Extern("FreeLibrary", lib: "kernel32")
+fun win_free_library(handle: *ffi.CVoid) -> I32
+
+@When(BuildTarget.IS_UNIX)
+@Extern("dlopen", lib: "dl")
+fun unix_dlopen(name: *U8, flags: I32) -> ?*ffi.CVoid
+
+@When(BuildTarget.IS_UNIX)
+@Extern("dlsym", lib: "dl")
+fun unix_dlsym(handle: *ffi.CVoid, name: *U8) -> ?*ffi.CVoid
+
+@When(BuildTarget.IS_UNIX)
+@Extern("dlclose", lib: "dl")
+fun unix_dlclose(handle: *ffi.CVoid) -> I32
+
+@When(BuildTarget.OS == .Windows)
+fun PlatformOpen(path: String) -> ?*ffi.CVoid {
+	let cpath = unsafe ffi.ToCString(path)
+	defer {
+		unsafe ffi.Free(cpath as *ffi.CVoid)
+	}
+	unsafe win_load_library(cpath)
+}
+
+@When(BuildTarget.IS_UNIX)
+fun PlatformOpen(path: String) -> ?*ffi.CVoid {
+	let cpath = unsafe ffi.ToCString(path)
+	defer {
+		unsafe ffi.Free(cpath as *ffi.CVoid)
+	}
+	// RTLD_LAZY = 1 across Linux, macOS, BSDs.
+	unsafe unix_dlopen(cpath, 1)
+}
+
+@When(BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX)
+fun PlatformOpen(path: String) -> ?*ffi.CVoid {
+	_ = path
+	.None
+}
+
+@When(BuildTarget.OS == .Windows)
+fun PlatformSym(raw: *ffi.CVoid, symbol: String) -> ?*ffi.CVoid {
+	let cname = unsafe ffi.ToCString(symbol)
+	defer {
+		unsafe ffi.Free(cname as *ffi.CVoid)
+	}
+	unsafe win_get_proc_address(raw, cname)
+}
+
+@When(BuildTarget.IS_UNIX)
+fun PlatformSym(raw: *ffi.CVoid, symbol: String) -> ?*ffi.CVoid {
+	let cname = unsafe ffi.ToCString(symbol)
+	defer {
+		unsafe ffi.Free(cname as *ffi.CVoid)
+	}
+	unsafe unix_dlsym(raw, cname)
+}
+
+@When(BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX)
+fun PlatformSym(raw: *ffi.CVoid, symbol: String) -> ?*ffi.CVoid {
+	_ = raw
+	_ = symbol
+	.None
+}
+
+@When(BuildTarget.OS == .Windows)
+fun PlatformClose(raw: *ffi.CVoid) {
+	_ = unsafe win_free_library(raw)
+}
+
+@When(BuildTarget.IS_UNIX)
+fun PlatformClose(raw: *ffi.CVoid) {
+	_ = unsafe unix_dlclose(raw)
+}
+
+@When(BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX)
+fun PlatformClose(raw: *ffi.CVoid) {
+	_ = raw
+}
+
+// --- Channel-Backed Loader Lock ---
+
+/// Non-reentrant coroutine/thread mutex implemented as a seeded `Channel[Bool]` semaphore.
+///
+/// `New()` seeds one token; `Acquire` receives the token (suspending cooperatively when
+/// contended), `Release` returns it. Copies share the same underlying channel. Calling
+/// `Acquire` re-entrantly from inside `With` deadlocks by design; keep critical sections tiny.
+pub struct LoaderLock {
+	sem: Channel[Bool]
+}
+
+def LoaderLock {
+	/// Creates a new unlocked loader lock with one seeded token.
+	pub fun New() -> LoaderLock {
+		let lock = LoaderLock{ sem: Channel[Bool].New(1) }
+		_ = lock.sem.TrySend(true)
+		lock
+	}
+
+	/// Acquires the lock, yielding to other coroutines until the token is available.
+	pub fun Acquire(self) {
+		let got = <-self.sem
+		match got {
+			.Some(_) => {}
+			.None => panic "dynload loader lock channel closed"
+		}
+	}
+
+	/// Releases a previously acquired lock token.
+	pub fun Release(self) {
+		_ = self.sem.TrySend(true)
+	}
+
+	/// Acquires the lock, runs `f`, and releases the lock via `defer` on return or panic.
+	pub fun With[R](self, f: () -> R) -> R {
+		self.Acquire()
+		defer {
+			self.Release()
+		}
+		f()
+	}
+}
+
+// --- Safe Handles & Symbols ---
+
+struct DynHandleState {
+	lock: LoaderLock
+	raw: ?*ffi.CVoid
+	closed: Bool
+}
+
+/// Safe shared-ownership wrapper around a native library handle.
+///
+/// Copies share one lifecycle state; `Close` is idempotent and marks every copy closed, after
+/// which `Sym`/`Raw` fail instead of using a dangling handle.
+pub struct DynHandle {
+	state: ^DynHandleState
+}
+
+def DynHandle {
+	/// Returns `true` once `Close` has been called on this handle or any copy.
+	pub fun IsClosed(self) -> Bool {
+		let state = self.state
+		state.lock.Acquire()
+		defer {
+			state.lock.Release()
+		}
+		state.closed
+	}
+
+	/// Returns `true` while the handle is open and has a native library pointer.
+	pub fun IsValid(self) -> Bool {
+		let state = self.state
+		state.lock.Acquire()
+		defer {
+			state.lock.Release()
+		}
+		!state.closed && state.raw != .None
+	}
+
+	/// Returns the raw native handle while open, or `.None` after `Close`.
+	pub fun Raw(self) -> ?*ffi.CVoid {
+		let state = self.state
+		state.lock.Acquire()
+		defer {
+			state.lock.Release()
+		}
+		if state.closed { return .None }
+		state.raw
+	}
+}
+
+/// Opaque resolved C symbol pointer with casting helpers for `std.ffi.CFunc`.
+pub struct DynSymbol {
+	ptr: *ffi.CVoid
+}
+
+def DynSymbol {
+	/// Returns the raw `void*` symbol address.
+	pub fun Raw(self) -> *ffi.CVoid {
+		self.ptr
+	}
+
+	/// Returns the numeric address (useful for logging and non-zero checks).
+	pub fun Address(self) -> USize {
+		self.ptr as USize
+	}
+
+	/// Casts the symbol to a typed C function pointer `ffi.CFunc[F]` (call inside `unsafe`).
+	pub fun AsFunc[F](self) -> ffi.CFunc[F] {
+		self.ptr as ffi.CFunc[F]
+	}
+}
+
+/// Opens a dynamic library at `path` (never an empty path; no implicit candidate search).
+pub fun Open(path: String) -> DynHandle ! DynError {
+	if path.Len() == 0 || HasNulByte(path) {
+		return .Err(DynError.New(.InvalidPath, "dynamic library path must be non-empty and contain no NUL"))
+	}
+	match PlatformOpen(path) {
+		.Some(raw) => .Ok(DynHandle{
+			state: box DynHandleState{ lock: LoaderLock.New(); raw: .Some(raw); closed: false }
+		})
+		.None => .Err(DynError.New(.OpenFailed, "unable to open dynamic library: " + path))
+	}
+}
+
+/// Resolves `symbol` from an open `handle`.
+pub fun Sym(handle: DynHandle, symbol: String) -> DynSymbol ! DynError {
+	let state = handle.state
+	state.lock.Acquire()
+	defer {
+		state.lock.Release()
+	}
+	if state.closed {
+		return .Err(DynError.New(.Closed, "dynamic library handle is closed"))
+	}
+	let raw = match state.raw {
+		.Some(r) => r
+		.None => return .Err(DynError.New(.Closed, "dynamic library handle has no native handle"))
+	}
+	if symbol.Len() == 0 || HasNulByte(symbol) {
+		return .Err(DynError.New(.InvalidSymbol, "symbol name must be non-empty and contain no NUL"))
+	}
+	match PlatformSym(raw, symbol) {
+		.Some(ptr) => .Ok(DynSymbol{ ptr: ptr })
+		.None => .Err(DynError.New(.SymbolNotFound, "missing symbol '" + symbol + "'"))
+	}
+}
+
+/// Closes `handle`. Idempotent across all copies; subsequent `Sym`/`Raw` calls report `.Closed`.
+pub fun Close(handle: DynHandle) {
+	let state = handle.state
+	var rawToClose: ?*ffi.CVoid = .None
+	state.lock.Acquire()
+	if !state.closed {
+		state.closed = true
+		rawToClose = state.raw
+		state.raw = .None
+	}
+	state.lock.Release()
+	if let .Some(raw) = rawToClose {
+		PlatformClose(raw)
+	}
+}
+
+// --- Safe Atomic Registry ---
+
+struct RegistryEntry[T] {
+	handle: DynHandle
+	state: T
+	path: String
+}
+
+struct RegistryInner[T] {
+	lock: LoaderLock
+	current: ?RegistryEntry[T]
+	retiredHandles: List[DynHandle]
+}
+
+/// Thread/coroutine-safe registry holding arbitrary caller state `T` for one loaded library.
+///
+/// `LoadFrom` / `LoadCandidates` open a fresh handle, run the caller's resolver to resolve
+/// **all** required symbols into `T`, and only then publish `T` under `LoaderLock`. Failed opens
+/// or resolver failures close only the fresh handle and leave the current state untouched.
+/// Successful replacements move the previous handle into `retiredHandles`, which is never
+/// `dlclose`d (retired libraries stay mapped for process lifetime so old symbol pointers remain
+/// callable). The resolver runs outside the registry lock, so it may safely call `Current()`.
+pub struct SafeRegistry[T] {
+	inner: ^RegistryInner[T]
+}
+
+def[T] SafeRegistry[T] {
+	/// Creates an empty registry.
+	pub fun New() -> SafeRegistry[T] {
+		SafeRegistry[T]{
+			inner: box RegistryInner[T]{
+				lock: LoaderLock.New()
+				current: Option[RegistryEntry[T]].None
+				retiredHandles: List[DynHandle].New()
+			}
+		}
+	}
+
+	fun Publish(self, handle: DynHandle, path: String, state: T) {
+		let inner = self.inner
+		inner.lock.Acquire()
+		defer {
+			inner.lock.Release()
+		}
+		match inner.current {
+			.Some(old) => {
+				// Never dlclose a replaced handle: cached function pointers may still be in use.
+				inner.retiredHandles.Push(old.handle)
+			}
+			.None => {}
+		}
+		inner.current = .Some(RegistryEntry[T]{ handle: handle; state: state; path: path })
+	}
+
+	/// Opens `path` as the only candidate, resolves state via `resolver`, then publishes it.
+	pub fun LoadFrom(self, path: String, resolver: (DynHandle, String) -> T ! DynError) -> T ! DynError {
+		let candidates: List[String] = [path]
+		self.LoadCandidates(candidates, resolver)
+	}
+
+	/// Iterates `candidates` in order. For each candidate: opens a fresh handle, calls `resolver`
+	/// outside the registry lock, and publishes on success. Failures close only the fresh handle
+	/// and continue to the next candidate; if all fail, the existing state is preserved unchanged.
+	pub fun LoadCandidates(self, candidates: List[String], resolver: (DynHandle, String) -> T ! DynError) -> T ! DynError {
+		if candidates.Len() == 0 {
+			return .Err(DynError.New(.NoCandidates, "no dynamic library candidates supplied"))
+		}
+		var tried = ""
+		var firstError: ?DynError = .None
+		var i: I64 = 0
+		for i < candidates.Len() {
+			let cand = candidates[i]
+			if tried != "" {
+				tried = tried + ", "
+			}
+			tried = tried + cand
+			match Open(cand) {
+				.Ok(handle) => {
+					match resolver(handle, cand) {
+						.Ok(state) => {
+							self.Publish(handle, cand, state)
+							return .Ok(state)
+						}
+						.Err(err) => {
+							// Fresh handle failed symbol resolution: close only it, never publish.
+							Close(handle)
+							if firstError == .None {
+								firstError = .Some(err)
+							}
+						}
+					}
+				}
+				.Err(err) => {
+					if firstError == .None {
+						firstError = .Some(err)
+					}
+				}
+			}
+			i += 1
+		}
+		if let .Some(err) = firstError {
+			return .Err(DynError.New(err.kind, err.message + " (tried: " + tried + ")"))
+		}
+		.Err(DynError.New(.NoCandidates, "no dynamic library candidate succeeded (tried: " + tried + ")"))
+	}
+
+	/// Returns a snapshot of the currently published state, or `.None` if never loaded.
+	pub fun Current(self) -> ?T {
+		let inner = self.inner
+		inner.lock.Acquire()
+		defer {
+			inner.lock.Release()
+		}
+		match inner.current {
+			.Some(entry) => Option[T].Some(entry.state)
+			.None => Option[T].None
+		}
+	}
+
+	/// Returns the path of the currently published library, or `""` if never loaded.
+	pub fun CurrentPath(self) -> String {
+		let inner = self.inner
+		inner.lock.Acquire()
+		defer {
+			inner.lock.Release()
+		}
+		match inner.current {
+			.Some(entry) => entry.path
+			.None => ""
+		}
+	}
+
+	/// Returns `true` when a library state has been published.
+	pub fun IsLoaded(self) -> Bool {
+		let inner = self.inner
+		inner.lock.Acquire()
+		defer {
+			inner.lock.Release()
+		}
+		match inner.current {
+			.Some(_) => true
+			.None => false
+		}
+	}
+
+	/// Returns the number of replaced handles retired by successful swaps (never dlclosed).
+	pub fun RetiredCount(self) -> I64 {
+		let inner = self.inner
+		inner.lock.Acquire()
+		defer {
+			inner.lock.Release()
+		}
+		inner.retiredHandles.Len()
+	}
+}
