@@ -27,7 +27,7 @@ Cross-platform safe dynamic library loading foundation for Lin.
 - **`LoaderLock`**：`New()` 预置一个 `Channel[Bool]` 令牌；`Acquire` 协作式接收令牌；`Release` 归还；`With[R](f)` 自动获取并在正常返回或 panic 时通过 `defer` 释放。
 - **`SafeRegistry[T]`**：通用注册表，保存调用方状态 `T`、库路径与句柄。`LoadFrom` / `LoadCandidates` 先打开新句柄，在**注册表锁之外**调用 `resolver(handle, path) -> T ! DynError`（回调内可安全读取 `Current()`），全部符号解析成功后才原子发布；任一失败只关闭新句柄、保持原状态不变；成功替换将旧句柄推入永不卸载的退休列表。`Current`、`CurrentPath`、`IsLoaded`、`RetiredCount` 提供加锁快照。
 - **原生封装**：`DynHandle`（共享生命周期、幂等 `Close`、关闭后 `Sym`/`Raw`/`IsValid` 拒绝使用）、`DynSymbol`（`Raw`、`Address`、`AsFunc[F]` 转换为 `ffi.CFunc[F]`）、`DynError { kind, message }` 与 `ToString`。
-- **平台支持**：macOS/Unix 使用 `dlopen`/`dlsym`/`dlclose`（`RTLD_LAZY = 1`）；Windows 使用 `LoadLibraryA`/`GetProcAddress`/`FreeLibrary`；其他目标可编译并返回结构化 `.OpenFailed`/`.SymbolNotFound`，不做原生调用。
+- **平台支持**：macOS 使用 `dlopen`/`dlsym`/`dlclose`（`RTLD_LAZY|RTLD_LOCAL = 5`，不污染全局符号命名空间）；Linux/BSD 使用 `dlopen`/`dlsym`/`dlclose`（`RTLD_LAZY = 1`）；Windows 使用 `LoadLibraryA`/`GetProcAddress`/`FreeLibrary`；其他目标可编译并返回结构化 `.OpenFailed`/`.SymbolNotFound`，不做原生调用。
 
 ### 安装
 
@@ -118,7 +118,7 @@ fun Probe() -> Bool {
 
 | 平台 | Open | Sym | Close | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| macOS | `dlopen`（`lib: "dl"`） | `dlsym` | `dlclose` | `RTLD_LAZY = 1`；`/usr/lib/libSystem.B.dylib` 等系统库由 dyld shared cache 解析。 |
+| macOS | `dlopen`（`lib: "dl"`） | `dlsym` | `dlclose` | `RTLD_LAZY\|RTLD_LOCAL = 5`，打开的库不污染全局符号命名空间；`/usr/lib/libSystem.B.dylib` 等系统库由 dyld shared cache 解析。 |
 | Linux / BSD | `dlopen`（`lib: "dl"`） | `dlsym` | `dlclose` | `RTLD_LAZY = 1`。 |
 | Windows | `LoadLibraryA`（`kernel32`） | `GetProcAddress` | `FreeLibrary` | 路径经 `ffi.ToCString` 转换后传给 ANSI 入口。 |
 | 其他目标 | 不支持 | 不支持 | 空操作 | 返回结构化错误，不 panic。 |
@@ -127,7 +127,7 @@ fun Probe() -> Bool {
 
 - **核心即 FFI 边界**：核心导入 `std.ffi` 并声明 `@Extern` 原生入口，不是 `[pure]` 包，仅供需要动态加载的 FFI 包使用。
 - **Windows ANSI 代码页**：`LoadLibraryA` 沿用现有 Lin 加载器约定；路径包含当前 ANSI 代码页外字符时可能无法打开，请使用 ASCII 路径或将 DLL 放入 `PATH`。
-- **RTLD_LAZY**：与现有 Lin 加载器一致采用延迟绑定；缺失数据符号仍由 `dlsym` 报错，未解析的延迟函数重定位会在库首次使用时暴露。
+- **RTLD_LAZY**：与现有 Lin 加载器一致采用延迟绑定；缺失数据符号仍由 `dlsym` 报错，未解析的延迟函数重定位会在库首次使用时暴露。macOS 打开标志为 `RTLD_LAZY|RTLD_LOCAL = 5`（不污染全局符号命名空间），其他 Unix 目标为 `RTLD_LAZY = 1`。
 - **锁不可重入**：`LoaderLock` 是简单互斥锁；`SafeRegistry` 已把回调移出锁外，但直接使用者不得在同一把锁的临界区内递归 `With`。
 - **不显式卸载当前状态**：`SafeRegistry` 不提供 `Unload`/`Clear`；已加载库与退休句柄保持映射直到进程退出，避免缓存函数指针 UAF。
 - **无符号缓存**：`Sym` 每次调用都执行原生查找；`SafeRegistry` 调用方应在自己的 `T` 表中一次解析全部符号。

@@ -586,6 +586,117 @@ fun TestSafeRegistryFallbackAndReentrantResolver(t: ^testing.Test) {
 }
 
 @Test
+fun TestSafeRegistryLoadCandidatesPrefersResolverErrorOverLaterOpenError(t: ^testing.Test) {
+	let registry = SafeRegistry[ProbeState].New()
+	let lib = HostSystemLibraryPath()
+	let missing = "__lin_dynload_missing_second_candidate__.dylib"
+	let capture = box ProbeCapture{ opened: List[DynHandle].New(); attempts: 0; seenPrevious: 0 }
+	let failingResolver: (DynHandle, String) -> ProbeState ! DynError = (handle, path) => {
+		capture.attempts = capture.attempts + 1
+		capture.opened.Push(handle)
+		let primary = try Sym(handle, HostPrimarySymbolName())
+		let missingSym = try Sym(handle, "__lin_dynload_missing_symbol_priority__")
+		.Ok(ProbeState{ path: path; primary: primary; secondary: missingSym })
+	}
+	// Candidate 1 opens and fails resolution with SymbolNotFound; candidate 2 fails to open with
+	// OpenFailed. The resolver failure must win, and candidate 1's fresh handle must be closed.
+	let candidates: List[String] = [lib, missing]
+	match registry.LoadCandidates(candidates, failingResolver) {
+		.Ok(_) => t.Fail("expected resolver failure to fail load")
+		.Err(e) => {
+			t.Equal(e.kind, DynErrorKind.SymbolNotFound)
+			t.Assert(e.message.Contains("missing symbol"))
+			t.Assert(e.message.Contains("__lin_dynload_missing_symbol_priority__"))
+			t.Assert(e.message.Contains("tried:"))
+		}
+	}
+	t.Equal(capture.attempts, 1)
+	t.Equal(capture.opened.Len(), 1)
+	let fresh = capture.opened[0]
+	t.Assert(fresh.IsClosed())
+	t.Assert(!fresh.IsValid())
+	match Sym(fresh, HostPrimarySymbolName()) {
+		.Ok(_) => t.Fail("fresh handle from failed candidate must be closed")
+		.Err(e) => t.Equal(e.kind, DynErrorKind.Closed)
+	}
+	t.Assert(!registry.IsLoaded())
+	t.Equal(registry.RetiredCount(), 0)
+
+	// Reverse order: open failure first, then resolver failure -> resolver error still wins.
+	let capture2 = box ProbeCapture{ opened: List[DynHandle].New(); attempts: 0; seenPrevious: 0 }
+	let failingResolver2: (DynHandle, String) -> ProbeState ! DynError = (handle, path) => {
+		capture2.attempts = capture2.attempts + 1
+		capture2.opened.Push(handle)
+		let primary = try Sym(handle, HostPrimarySymbolName())
+		let missingSym = try Sym(handle, "__lin_dynload_missing_symbol_priority__")
+		.Ok(ProbeState{ path: path; primary: primary; secondary: missingSym })
+	}
+	let reversed: List[String] = [missing, lib]
+	match registry.LoadCandidates(reversed, failingResolver2) {
+		.Ok(_) => t.Fail("expected resolver failure to fail reversed load")
+		.Err(e) => t.Equal(e.kind, DynErrorKind.SymbolNotFound)
+	}
+	t.Equal(capture2.attempts, 1)
+	t.Equal(capture2.opened.Len(), 1)
+	t.Assert(capture2.opened[0].IsClosed())
+	t.Assert(!registry.IsLoaded())
+}
+
+@Test
+fun TestSafeRegistryLoadCandidatesAllOpenFailPreservesOpenError(t: ^testing.Test) {
+	let registry = SafeRegistry[ProbeState].New()
+	let missingFirst = "__lin_dynload_missing_first_candidate__.dylib"
+	let missingSecond = "__lin_dynload_missing_other_candidate__.dylib"
+	let capture = box ProbeCapture{ opened: List[DynHandle].New(); attempts: 0; seenPrevious: 0 }
+	let resolver: (DynHandle, String) -> ProbeState ! DynError = (handle, path) => {
+		capture.attempts = capture.attempts + 1
+		capture.opened.Push(handle)
+		ResolveProbeState(handle, path)
+	}
+	let candidates: List[String] = [missingFirst, missingSecond]
+	match registry.LoadCandidates(candidates, resolver) {
+		.Ok(_) => t.Fail("expected all-missing candidates to fail")
+		.Err(e) => {
+			t.Equal(e.kind, DynErrorKind.OpenFailed)
+			t.Assert(e.message.Contains(missingFirst))
+			t.Assert(e.message.Contains("tried:"))
+		}
+	}
+	// Resolver never ran and no handle was opened or leaked.
+	t.Equal(capture.attempts, 0)
+	t.Equal(capture.opened.Len(), 0)
+	t.Assert(!registry.IsLoaded())
+	t.Equal(registry.CurrentPath(), "")
+	t.Equal(registry.RetiredCount(), 0)
+
+	// A resolver failure on every candidate keeps the resolver error and closes every fresh
+	// handle opened along the way.
+	let lib = HostSystemLibraryPath()
+	let capture3 = box ProbeCapture{ opened: List[DynHandle].New(); attempts: 0; seenPrevious: 0 }
+	let failingResolver: (DynHandle, String) -> ProbeState ! DynError = (handle, path) => {
+		capture3.attempts = capture3.attempts + 1
+		capture3.opened.Push(handle)
+		let primary = try Sym(handle, HostPrimarySymbolName())
+		let missingSym = try Sym(handle, "__lin_dynload_missing_symbol_leakcheck__")
+		.Ok(ProbeState{ path: path; primary: primary; secondary: missingSym })
+	}
+	let mixed: List[String] = [lib, lib]
+	match registry.LoadCandidates(mixed, failingResolver) {
+		.Ok(_) => t.Fail("expected resolver failures to fail load")
+		.Err(e) => t.Equal(e.kind, DynErrorKind.SymbolNotFound)
+	}
+	t.Equal(capture3.attempts, 2)
+	t.Equal(capture3.opened.Len(), 2)
+	var k: I64 = 0
+	for k < capture3.opened.Len() {
+		t.Assert(capture3.opened[k].IsClosed())
+		k += 1
+	}
+	t.Assert(!registry.IsLoaded())
+	t.Equal(registry.RetiredCount(), 0)
+}
+
+@Test
 fun TestSafeRegistryConcurrentMixedOperationsRaceSafe(t: ^testing.Test) {
 	let registry = SafeRegistry[ProbeState].New()
 	let lib = HostSystemLibraryPath()

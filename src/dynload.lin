@@ -162,6 +162,18 @@ fun unix_dlsym(handle: *ffi.CVoid, name: *U8) -> ?*ffi.CVoid
 @Extern("dlclose", lib: "dl")
 fun unix_dlclose(handle: *ffi.CVoid) -> I32
 
+// RTLD_LAZY = 1 on every Unix; RTLD_LOCAL = 4 on macOS (keeps opened libraries out of the
+// global symbol namespace, avoiding symbol pollution between loaded libraries).
+@When(BuildTarget.OS == .MacOS)
+fun PlatformOpenFlags() -> I32 {
+	5
+}
+
+@When(BuildTarget.IS_UNIX && BuildTarget.OS != .MacOS)
+fun PlatformOpenFlags() -> I32 {
+	1
+}
+
 @When(BuildTarget.OS == .Windows)
 fun PlatformOpen(path: String) -> ?*ffi.CVoid {
 	let cpath = unsafe ffi.ToCString(path)
@@ -177,8 +189,8 @@ fun PlatformOpen(path: String) -> ?*ffi.CVoid {
 	defer {
 		unsafe ffi.Free(cpath as *ffi.CVoid)
 	}
-	// RTLD_LAZY = 1 across Linux, macOS, BSDs.
-	unsafe unix_dlopen(cpath, 1)
+	// macOS: RTLD_LAZY|RTLD_LOCAL (5); other Unix: RTLD_LAZY (1).
+	unsafe unix_dlopen(cpath, PlatformOpenFlags())
 }
 
 @When(BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX)
@@ -461,7 +473,10 @@ def[T] SafeRegistry[T] {
 			return .Err(DynError.New(.NoCandidates, "no dynamic library candidates supplied"))
 		}
 		var tried = ""
-		var firstError: ?DynError = .None
+		// Resolver failures (library opened but symbols missing) are more informative than
+		// open failures from later candidates, so they take priority in the returned error.
+		var resolverErr: ?DynError = .None
+		var openErr: ?DynError = .None
 		var i: I64 = 0
 		for i < candidates.Len() {
 			let cand = candidates[i]
@@ -471,29 +486,39 @@ def[T] SafeRegistry[T] {
 			tried = tried + cand
 			match Open(cand) {
 				.Ok(handle) => {
+					var published = false
+					defer {
+						// Close only the fresh handle when it was never handed to the registry;
+						// a published handle is owned by the registry and must stay open.
+						if !published {
+							Close(handle)
+						}
+					}
 					match resolver(handle, cand) {
 						.Ok(state) => {
 							self.Publish(handle, cand, state)
+							published = true
 							return .Ok(state)
 						}
 						.Err(err) => {
-							// Fresh handle failed symbol resolution: close only it, never publish.
-							Close(handle)
-							if firstError == .None {
-								firstError = .Some(err)
+							if resolverErr == .None {
+								resolverErr = .Some(err)
 							}
 						}
 					}
 				}
 				.Err(err) => {
-					if firstError == .None {
-						firstError = .Some(err)
+					if openErr == .None {
+						openErr = .Some(err)
 					}
 				}
 			}
 			i += 1
 		}
-		if let .Some(err) = firstError {
+		if let .Some(err) = resolverErr {
+			return .Err(DynError.New(err.kind, err.message + " (tried: " + tried + ")"))
+		}
+		if let .Some(err) = openErr {
 			return .Err(DynError.New(err.kind, err.message + " (tried: " + tried + ")"))
 		}
 		.Err(DynError.New(.NoCandidates, "no dynamic library candidate succeeded (tried: " + tried + ")"))

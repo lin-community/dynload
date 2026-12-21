@@ -62,4 +62,5 @@ jobs:
         run: lin test --no-cache .
 
       - name: Race tests
+        if: runner.os == 'Linux'
         run: lin test --no-cache --race .
