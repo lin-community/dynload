@@ -2,8 +2,8 @@
 //!
 //! This package is an FFI boundary by design: it wraps the native
 //! `dlopen`/`dlsym`/`dlclose` (Unix/macOS) and `LoadLibraryA`/`GetProcAddress`/`FreeLibrary`
-//! (Windows) calls through `std.ffi`, and provides the loader hardening primitives shared by
-//! Lin FFI packages:
+//! (Windows) calls through `core.ffi` C ABI types and `std.ffi` C-string helpers, and provides
+//! the loader hardening primitives shared by Lin FFI packages:
 //!
 //! - `ResolveCandidates`: exact explicit path or env-var + ordered deduplicated defaults.
 //! - `LoaderLock`: `Channel[Bool]` seeded-token semaphore (no atomic spinlock).
@@ -11,7 +11,9 @@
 //!   failed-fresh-handle cleanup, and process-lifetime retired handles.
 //! - `Open` / `Sym` / `Close`: thin idempotent native wrappers with a closed-state handle.
 
-import std.ffi
+import core.ffi
+import std.alloc
+import std.ffi as sffi
 import std.os
 
 /// Package version.
@@ -136,62 +138,11 @@ pub fun CandidateLibraryPaths(explicitPath: String, envVar: String, names: List[
 	ResolveCandidates(explicitPath, envVar, names)
 }
 
-// --- Platform Dynamic Library Primitives ---
-
-@When(BuildTarget.OS == .Windows)
-@Extern("LoadLibraryA", lib: "kernel32")
-fun win_load_library(name: *U8) -> ?*ffi.CVoid
-
-@When(BuildTarget.OS == .Windows)
-@Extern("GetProcAddress", lib: "kernel32")
-fun win_get_proc_address(handle: *ffi.CVoid, name: *U8) -> ?*ffi.CVoid
-
-@When(BuildTarget.OS == .Windows)
-@Extern("FreeLibrary", lib: "kernel32")
-fun win_free_library(handle: *ffi.CVoid) -> I32
-
-@When(BuildTarget.IS_UNIX)
-@Extern("dlopen", lib: "dl")
-fun unix_dlopen(name: *U8, flags: I32) -> ?*ffi.CVoid
-
-@When(BuildTarget.IS_UNIX)
-@Extern("dlsym", lib: "dl")
-fun unix_dlsym(handle: *ffi.CVoid, name: *U8) -> ?*ffi.CVoid
-
-@When(BuildTarget.IS_UNIX)
-@Extern("dlclose", lib: "dl")
-fun unix_dlclose(handle: *ffi.CVoid) -> I32
-
-// RTLD_LAZY = 1 on every Unix; RTLD_LOCAL = 4 on macOS (keeps opened libraries out of the
-// global symbol namespace, avoiding symbol pollution between loaded libraries).
-@When(BuildTarget.OS == .MacOS)
-fun PlatformOpenFlags() -> I32 {
-	5
-}
-
-@When(BuildTarget.IS_UNIX && BuildTarget.OS != .MacOS)
-fun PlatformOpenFlags() -> I32 {
-	1
-}
-
-@When(BuildTarget.OS == .Windows)
-fun PlatformOpen(path: String) -> ?*ffi.CVoid {
-	let cpath = unsafe ffi.ToCString(path)
-	defer {
-		unsafe ffi.Free(cpath as *ffi.CVoid)
-	}
-	unsafe win_load_library(cpath)
-}
-
-@When(BuildTarget.IS_UNIX)
-fun PlatformOpen(path: String) -> ?*ffi.CVoid {
-	let cpath = unsafe ffi.ToCString(path)
-	defer {
-		unsafe ffi.Free(cpath as *ffi.CVoid)
-	}
-	// macOS: RTLD_LAZY|RTLD_LOCAL (5); other Unix: RTLD_LAZY (1).
-	unsafe unix_dlopen(cpath, PlatformOpenFlags())
-}
+// --- Platform Dynamic Library Primitives (unsupported targets) ---
+//
+// Unix/macOS backends live in `dynload_unix.lin`; Windows lives in `dynload_windows.lin`.
+// The fallbacks below keep every other target compiling with structured errors and no
+// unsafe native calls.
 
 @When(BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX)
 fun PlatformOpen(path: String) -> ?*ffi.CVoid {
@@ -199,39 +150,11 @@ fun PlatformOpen(path: String) -> ?*ffi.CVoid {
 	.None
 }
 
-@When(BuildTarget.OS == .Windows)
-fun PlatformSym(raw: *ffi.CVoid, symbol: String) -> ?*ffi.CVoid {
-	let cname = unsafe ffi.ToCString(symbol)
-	defer {
-		unsafe ffi.Free(cname as *ffi.CVoid)
-	}
-	unsafe win_get_proc_address(raw, cname)
-}
-
-@When(BuildTarget.IS_UNIX)
-fun PlatformSym(raw: *ffi.CVoid, symbol: String) -> ?*ffi.CVoid {
-	let cname = unsafe ffi.ToCString(symbol)
-	defer {
-		unsafe ffi.Free(cname as *ffi.CVoid)
-	}
-	unsafe unix_dlsym(raw, cname)
-}
-
 @When(BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX)
 fun PlatformSym(raw: *ffi.CVoid, symbol: String) -> ?*ffi.CVoid {
 	_ = raw
 	_ = symbol
 	.None
-}
-
-@When(BuildTarget.OS == .Windows)
-fun PlatformClose(raw: *ffi.CVoid) {
-	_ = unsafe win_free_library(raw)
-}
-
-@When(BuildTarget.IS_UNIX)
-fun PlatformClose(raw: *ffi.CVoid) {
-	_ = unsafe unix_dlclose(raw)
 }
 
 @When(BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX)
@@ -280,6 +203,43 @@ def LoaderLock {
 		}
 		f()
 	}
+}
+
+// --- Native C-String Bridge ---
+
+const CSTRING_STACK_CAP: I64 = 1024
+
+let gCStringLock: LoaderLock = LoaderLock.New()
+
+/// Runs native call `op` with a NUL-terminated copy of `s`.
+///
+/// Short paths and symbols (the common case) are copied into a per-call stack buffer with
+/// zero unmanaged heap allocation. Longer inputs fall back to `std.ffi.ToCString`, guarded
+/// by a small dedicated lock so concurrent fallback conversions cannot observe recycled
+/// unmanaged buffers; the temporary C string is always freed with `defer`.
+fun WithCStringOp(s: String, op: (*U8) -> ?*ffi.CVoid) -> ?*ffi.CVoid {
+	let n = s.Len()
+	if n < CSTRING_STACK_CAP {
+		var buf: Array[U8, CSTRING_STACK_CAP] = Array.Zero()
+		var i: I64 = 0
+		for i < n {
+			buf[i] = s.ByteAt(i)
+			i += 1
+		}
+		buf[n] = 0
+		return unsafe { op(buf.AsPtr()) }
+	}
+	gCStringLock.With(() => {
+		match sffi.ToCString(s) {
+			.Some(p) => {
+				defer {
+					unsafe alloc.Free(p)
+				}
+				op(p)
+			}
+			.None => .None
+		}
+	})
 }
 
 // --- Safe Handles & Symbols ---
@@ -331,7 +291,7 @@ def DynHandle {
 	}
 }
 
-/// Opaque resolved C symbol pointer with casting helpers for `std.ffi.CFunc`.
+/// Opaque resolved C symbol pointer with casting helpers for `core.ffi.CFunc`.
 pub struct DynSymbol {
 	ptr: *ffi.CVoid
 }

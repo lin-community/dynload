@@ -1,0 +1,26 @@
+//! Windows platform backend for `dynload`: `LoadLibraryA`/`GetProcAddress`/`FreeLibrary`.
+
+@file:When(BuildTarget.OS == .Windows)
+
+import core.ffi
+
+@Extern("LoadLibraryA", lib: "kernel32")
+fun win_load_library(name: *U8) -> ?*ffi.CVoid
+
+@Extern("GetProcAddress", lib: "kernel32")
+fun win_get_proc_address(handle: *ffi.CVoid, name: *U8) -> ?*ffi.CVoid
+
+@Extern("FreeLibrary", lib: "kernel32")
+fun win_free_library(handle: *ffi.CVoid) -> I32
+
+fun PlatformOpen(path: String) -> ?*ffi.CVoid {
+	WithCStringOp(path, (cpath) => unsafe win_load_library(cpath))
+}
+
+fun PlatformSym(raw: *ffi.CVoid, symbol: String) -> ?*ffi.CVoid {
+	WithCStringOp(symbol, (cname) => unsafe win_get_proc_address(raw, cname))
+}
+
+fun PlatformClose(raw: *ffi.CVoid) {
+	_ = unsafe win_free_library(raw)
+}

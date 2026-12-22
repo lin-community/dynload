@@ -1,0 +1,39 @@
+//! Unix/macOS platform backend for `dynload`: `dlopen`/`dlsym`/`dlclose`.
+
+@file:When(BuildTarget.IS_UNIX)
+
+import core.ffi
+
+@Extern("dlopen", lib: "dl")
+fun unix_dlopen(name: *U8, flags: I32) -> ?*ffi.CVoid
+
+@Extern("dlsym", lib: "dl")
+fun unix_dlsym(handle: *ffi.CVoid, name: *U8) -> ?*ffi.CVoid
+
+@Extern("dlclose", lib: "dl")
+fun unix_dlclose(handle: *ffi.CVoid) -> I32
+
+// RTLD_LAZY = 1 on every Unix; RTLD_LOCAL = 4 on macOS (keeps opened libraries out of the
+// global symbol namespace, avoiding symbol pollution between loaded libraries).
+@When(BuildTarget.OS == .MacOS)
+fun PlatformOpenFlags() -> I32 {
+	5
+}
+
+@When(BuildTarget.IS_UNIX && BuildTarget.OS != .MacOS)
+fun PlatformOpenFlags() -> I32 {
+	1
+}
+
+fun PlatformOpen(path: String) -> ?*ffi.CVoid {
+	// macOS: RTLD_LAZY|RTLD_LOCAL (5); other Unix: RTLD_LAZY (1).
+	WithCStringOp(path, (cpath) => unsafe unix_dlopen(cpath, PlatformOpenFlags()))
+}
+
+fun PlatformSym(raw: *ffi.CVoid, symbol: String) -> ?*ffi.CVoid {
+	WithCStringOp(symbol, (cname) => unsafe unix_dlsym(raw, cname))
+}
+
+fun PlatformClose(raw: *ffi.CVoid) {
+	_ = unsafe unix_dlclose(raw)
+}

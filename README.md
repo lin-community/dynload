@@ -19,14 +19,14 @@ Cross-platform safe dynamic library loading foundation for the [Lin](https://git
 - **Atomic registry**: `SafeRegistry[T]` resolves all symbols through a caller callback before publishing, closes only the freshly opened handle on failure, preserves existing state on failure, and retires old handles on successful swaps without ever calling `dlclose` early.
 - **Thin native wrappers**: `Open`, `Sym`, `Close` around `dlopen`/`dlsym`/`dlclose` on Unix/macOS and `LoadLibraryA`/`GetProcAddress`/`FreeLibrary` on Windows, with a closed-state handle that is safe to copy and close idempotently.
 
-This package intentionally uses `std.ffi` and `@Extern` at its core: it **is** the FFI loader boundary for Lin packages. It is not marked as a pure-Lin package and contains no package dependencies.
+This package intentionally uses `core.ffi` (C ABI types and `CFunc[F]`), `std.ffi` (`ToCString` fallback), `std.alloc` (`Free`), and `@Extern` at its core: it **is** the FFI loader boundary for Lin packages. It is not marked as a pure-Lin package and contains no package dependencies. Platform backends are isolated in `src/dynload_unix.lin` and `src/dynload_windows.lin`.
 
 ### Features
 
 - **`ResolveCandidates(explicitPath, envVar, defaultNames)`**: when `explicitPath` is non-empty, returns **only** `[explicitPath]` (exact, no env/default fallback). Otherwise looks up environment variable **`envVar`** (the variable name, not a value), adds its non-empty value first, then non-empty `defaultNames`, deduplicating while preserving order and always returning a fresh list.
 - **`LoaderLock`**: `New()` seeds one `Channel[Bool]` token; `Acquire` receives it cooperatively; `Release` returns it; `With[R](f)` acquires, runs `f`, and releases via `defer` on normal return or panic.
 - **`SafeRegistry[T]`**: generic registry storing caller state `T` plus library path and handle. `LoadFrom` / `LoadCandidates` open a fresh handle, invoke `resolver(handle, path) -> T ! DynError` **outside** the registry lock (so callbacks may safely read `Current()`), publish atomically only after all symbols resolve, close the fresh handle on any resolver failure, keep the previous state untouched on failure, and push replaced handles into a never-unloaded retired list. `Current`, `CurrentPath`, `IsLoaded`, and `RetiredCount` provide synchronized snapshots.
-- **Native wrappers**: `DynHandle` (copyable shared lifecycle, idempotent `Close`, checks on `Sym`/`Raw`/`IsValid` after close), `DynSymbol` (`Raw`, `Address`, `AsFunc[F]` cast to `ffi.CFunc[F]`), `DynError { kind, message }` with `ToString`.
+- **Native wrappers**: `DynHandle` (copyable shared lifecycle, idempotent `Close`, checks on `Sym`/`Raw`/`IsValid` after close), `DynSymbol` (`Raw`, `Address`, `AsFunc[F]` cast to `core.ffi.CFunc[F]`), `DynError { kind, message }` with `ToString`. Short paths/symbols are converted through a zero-allocation stack C-string buffer; long inputs use a locked `std.ffi.ToCString` fallback freed with `std.alloc.Free`.
 - **Platform support**: macOS (`dlopen`/`dlsym`/`dlclose` with `RTLD_LAZY|RTLD_LOCAL = 5`, no global symbol pollution), Linux/BSD (`dlopen`/`dlsym`/`dlclose` with `RTLD_LAZY = 1`), Windows (`LoadLibraryA`/`GetProcAddress`/`FreeLibrary`). Other targets compile and return structured `.OpenFailed`/`.SymbolNotFound` errors without unsafe native calls.
 
 ### Installation
@@ -45,7 +45,7 @@ lin fetch
 lin check --deny-warnings .
 ```
 
-Requires Lin `>=0.19.3` (validated with official Lin `0.19.4`).
+Requires Lin `>=0.20.0` (validated with official Lin `0.20.0`).
 
 ### Quick Start
 
@@ -65,7 +65,7 @@ let search = dynload.ResolveCandidates("", "LIN_FOO_LIB", defaults)
 #### Safe registry with arbitrary API state
 
 ```lin
-import std.ffi
+import core.ffi
 import dynload
 
 struct FooApi {
@@ -120,12 +120,12 @@ fun Probe() -> Bool {
 | :--- | :--- | :--- | :--- | :--- |
 | macOS | `dlopen` (`lib: "dl"`) | `dlsym` | `dlclose` | `RTLD_LAZY\|RTLD_LOCAL = 5`; opened libraries do not pollute the global symbol namespace. System libraries such as `/usr/lib/libSystem.B.dylib` resolve from the dyld shared cache. |
 | Linux / BSD | `dlopen` (`lib: "dl"`) | `dlsym` | `dlclose` | `RTLD_LAZY = 1`. |
-| Windows | `LoadLibraryA` (`kernel32`) | `GetProcAddress` | `FreeLibrary` | Path converted with `ffi.ToCString` (UTF-8 bytes passed to the ANSI entry point). |
+| Windows | `LoadLibraryA` (`kernel32`) | `GetProcAddress` | `FreeLibrary` | Path converted to a NUL-terminated UTF-8 C string (stack buffer for short inputs, `std.ffi.ToCString` fallback for long inputs) and passed to the ANSI entry point. |
 | Other targets | unsupported | unsupported | no-op | Returns structured errors, never panics. |
 
 ### Known Limitations
 
-- **FFI by design**: the core imports `std.ffi` and declares `@Extern` native entry points; it is not a `[pure]` package and should only be used by FFI-facing packages.
+- **FFI by design**: the core imports `core.ffi`, `std.ffi`, `std.alloc`, and declares `@Extern` native entry points; it is not a `[pure]` package and should only be used by FFI-facing packages.
 - **Windows ANSI code page**: `LoadLibraryA` follows the existing Lin loader convention. Library paths containing characters outside the active ANSI code page may not open on Windows; use an ASCII path or place the DLL on `PATH`.
 - **RTLD_LAZY**: symbol resolution uses lazy binding like the existing Lin loaders; missing data symbols are still reported by `dlsym`, while unresolved lazy function relocations surface when the loaded library first uses them. On macOS the open flags are `RTLD_LAZY|RTLD_LOCAL = 5` (no global symbol pollution), while other Unix targets use `RTLD_LAZY = 1`.
 - **Non-reentrant lock**: `LoaderLock` is a simple mutex. `SafeRegistry` keeps callbacks outside its lock, but direct users must not recursively call `With` on the same lock.
@@ -142,7 +142,7 @@ lin test --no-cache .
 lin test --no-cache --race .
 ```
 
-CI runs the same gates on Ubuntu, macOS, and Windows with official Lin `0.19.4`.
+CI runs the same gates on Ubuntu, macOS, and Windows with official Lin `0.20.0`.
 
 ### License
 

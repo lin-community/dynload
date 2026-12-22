@@ -20,19 +20,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Lin 0.19.4 (Unix)
+      - name: Install Lin 0.20.0 (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          LIN_NO_MODIFY_PATH=1 LIN_VERSION=0.19.4 curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
+          LIN_NO_MODIFY_PATH=1 LIN_VERSION=0.20.0 curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
           echo "$HOME/.lin/bin" >> "$GITHUB_PATH"
 
-      - name: Install Lin 0.19.4 (Windows)
+      - name: Install Lin 0.20.0 (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $env:LIN_NO_MODIFY_PATH = "1"
-          $env:LIN_VERSION = "0.19.4"
+          $env:LIN_VERSION = "0.20.0"
           irm https://linlang-dev.github.io/lin/install.ps1 | iex
           "$HOME\.lin\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
@@ -56,7 +56,7 @@ jobs:
             echo "::error::dynload must not spawn curl/stty subprocesses"
             exit 1
           fi
-          # dynload is an FFI loader package by design; std.ffi/@Extern are expected in src/dynload.lin.
+          # dynload is an FFI loader package by design; core.ffi/std.ffi/@Extern are expected in src/dynload*.lin.
 
       - name: Run tests
         run: lin test --no-cache .

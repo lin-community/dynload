@@ -1,7 +1,8 @@
 @file:When(BuildTarget.IS_TEST)
 
-import std.ffi
+import core.ffi
 import std.os
+import std.strings
 import std.testing
 
 // --- Test Helpers ---
@@ -48,10 +49,8 @@ fun PrimarySymbolWorks(sym: DynSymbol) -> Bool {
 		return pid > 0u32
 	}
 	let strlenFn = sym.AsFunc[(*U8) -> USize]()
-	let cstr = unsafe ffi.ToCString("dynload")
-	defer {
-		unsafe ffi.Free(cstr as *ffi.CVoid)
-	}
+	// Compile-time literal C string: zero allocation and never shared/mutated.
+	let cstr = ffi.CStr("dynload") as *U8
 	let length = unsafe { strlenFn.Call(cstr) }
 	length == 7usize
 }
@@ -694,6 +693,69 @@ fun TestSafeRegistryLoadCandidatesAllOpenFailPreservesOpenError(t: ^testing.Test
 	}
 	t.Assert(!registry.IsLoaded())
 	t.Equal(registry.RetiredCount(), 0)
+}
+
+@Test
+fun TestPathAndSymbolNulAndLongFallbackBoundaries(t: ^testing.Test) {
+	// Interior NUL bytes must be rejected before any native call.
+	match Open("lib\0bad.dylib") {
+		.Ok(_) => t.Fail("Open must reject an interior-NUL path")
+		.Err(e) => t.Equal(e.kind, DynErrorKind.InvalidPath)
+	}
+	match Open("") {
+		.Ok(_) => t.Fail("Open must reject an empty path")
+		.Err(e) => t.Equal(e.kind, DynErrorKind.InvalidPath)
+	}
+	// Explicit paths are never trimmed or rewritten; the error reports the exact path.
+	let spaced = "  /nonexistent/lin dynload path  "
+	match Open(spaced) {
+		.Ok(_) => t.Fail("Open must fail for a missing explicit path")
+		.Err(e) => {
+			t.Equal(e.kind, DynErrorKind.OpenFailed)
+			t.Assert(e.message.Contains(spaced))
+		}
+	}
+	// Inputs longer than the stack c-string fast path exercise the heap fallback safely.
+	let longPath = "/" + "a".Repeat(4096)
+	match Open(longPath) {
+		.Ok(_) => t.Fail("Open must fail for a missing long path")
+		.Err(e) => {
+			t.Equal(e.kind, DynErrorKind.OpenFailed)
+			t.Assert(e.message.Contains(longPath))
+		}
+	}
+
+	let lib = HostSystemLibraryPath()
+	let handle = match Open(lib) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail("Open host library failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		Close(handle)
+	}
+	match Sym(handle, "str\0len") {
+		.Ok(_) => t.Fail("Sym must reject an interior-NUL symbol")
+		.Err(e) => t.Equal(e.kind, DynErrorKind.InvalidSymbol)
+	}
+	match Sym(handle, "") {
+		.Ok(_) => t.Fail("Sym must reject an empty symbol")
+		.Err(e) => t.Equal(e.kind, DynErrorKind.InvalidSymbol)
+	}
+	let longSym = "s".Repeat(4096)
+	match Sym(handle, longSym) {
+		.Ok(_) => t.Fail("Sym must fail for a missing long symbol")
+		.Err(e) => {
+			t.Equal(e.kind, DynErrorKind.SymbolNotFound)
+			t.Assert(e.message.Contains(longSym))
+		}
+	}
+
+	// Public struct literal remains source-compatible without any appended fields.
+	let literal = DynError{ kind: .InvalidPath; message: "legacy literal" }
+	t.Equal(literal.ToString(), "invalid path: legacy literal")
 }
 
 @Test
