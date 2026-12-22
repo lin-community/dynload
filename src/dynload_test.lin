@@ -1,5 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
+import std.alloc
 import std.ffi
 import std.os
 import std.testing
@@ -48,9 +49,12 @@ fun PrimarySymbolWorks(sym: DynSymbol) -> Bool {
 		return pid > 0u32
 	}
 	let strlenFn = sym.AsFunc[(*U8) -> USize]()
-	let cstr = unsafe ffi.ToCString("dynload")
+	let cstr = match ffi.ToCString("dynload") {
+		.Some(p) => p
+		.None => return false
+	}
 	defer {
-		unsafe ffi.Free(cstr as *ffi.CVoid)
+		unsafe alloc.Free(cstr)
 	}
 	let length = unsafe { strlenFn.Call(cstr) }
 	length == 7usize
