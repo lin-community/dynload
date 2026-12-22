@@ -12,7 +12,7 @@ Cross-platform safe dynamic library loading foundation for Lin.
 
 ### 定位
 
-`dynload 0.1.0` 是 Lin FFI 包（`wgpu`、`sdl3`、`raylib`、`miniaudio`、`openal`、`zstd`、`jpeg`、`webp`、`sqlite`、`gfx-ffi`）P0-6/P0-7/P0-8 安全加载器实践的公共地基。它把四类重复加载逻辑收拢为一个包：
+`dynload 0.1.2` 是 Lin FFI 包（`wgpu`、`sdl3`、`raylib`、`miniaudio`、`openal`、`zstd`、`jpeg`、`webp`、`sqlite`、`gfx-ffi`）P0-6/P0-7/P0-8 安全加载器实践的公共地基。它把四类重复加载逻辑收拢为一个包：
 
 - **候选路径解析**：显式路径精确匹配、环境变量覆盖、有序去重默认候选。
 - **并发串行化**：基于预置令牌 `Channel[Bool]` 信号量的协作式 `LoaderLock`（不自旋、无原子自旋锁，`--race` 可识别同步关系，协作协程不会饿死持锁者）。
@@ -35,7 +35,7 @@ Cross-platform safe dynamic library loading foundation for Lin.
 
 ```toml
 [dependencies]
-"lin-community/dynload" = "0.1.0"
+"lin-community/dynload" = "0.1.2"
 ```
 
 然后拉取并检查：
@@ -45,7 +45,7 @@ lin fetch
 lin check --deny-warnings .
 ```
 
-要求 Lin `>=0.20.0`（已用官方 `0.20.0` 验证）。
+要求 Lin `>=0.20.0`（已用官方 `0.20.2` 验证）。
 
 ### 快速上手
 
@@ -142,7 +142,7 @@ lin test --no-cache .
 lin test --no-cache --race .
 ```
 
-CI 在 Ubuntu、macOS、Windows 上使用官方 Lin `0.20.0` 执行相同门禁。
+CI 在 Ubuntu、Windows 上使用官方 Lin `0.20.2` 执行相同门禁，并提供可选手动触发的 macOS workflow dispatch 任务。
 
 ### 许可证
 

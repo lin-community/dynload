@@ -17,7 +17,7 @@ import std.ffi as sffi
 import std.os
 
 /// Package version.
-pub const VERSION: String = "0.1.0"
+pub const VERSION: String = "0.1.2"
 
 // --- Errors ---
 

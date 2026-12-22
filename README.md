@@ -12,7 +12,7 @@ Cross-platform safe dynamic library loading foundation for the [Lin](https://git
 
 ### Positioning
 
-`dynload 0.1.0` is the shared loader foundation extracted from the P0-6/P0-7/P0-8 hardening patterns used by Lin FFI packages (`wgpu`, `sdl3`, `raylib`, `miniaudio`, `openal`, `zstd`, `jpeg`, `webp`, `sqlite`, `gfx-ffi`). It centralizes four pieces of loader logic so every FFI package gets the same safety behavior by importing one package:
+`dynload 0.1.2` is the shared loader foundation extracted from the P0-6/P0-7/P0-8 hardening patterns used by Lin FFI packages (`wgpu`, `sdl3`, `raylib`, `miniaudio`, `openal`, `zstd`, `jpeg`, `webp`, `sqlite`, `gfx-ffi`). It centralizes four pieces of loader logic so every FFI package gets the same safety behavior by importing one package:
 
 - **Candidate resolution**: exact explicit paths, environment-variable overrides, ordered deduplicated defaults.
 - **Serialization**: a cooperative `LoaderLock` built on a seeded `Channel[Bool]` semaphore (no atomic spinlock, so `--race` sees the synchronization and cooperative coroutines cannot starve lock owners).
@@ -35,7 +35,7 @@ Add the package to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/dynload" = "0.1.0"
+"lin-community/dynload" = "0.1.2"
 ```
 
 Then fetch and check:
@@ -45,7 +45,7 @@ lin fetch
 lin check --deny-warnings .
 ```
 
-Requires Lin `>=0.20.0` (validated with official Lin `0.20.0`).
+Requires Lin `>=0.20.0` (validated with official Lin `0.20.2`).
 
 ### Quick Start
 
@@ -142,7 +142,7 @@ lin test --no-cache .
 lin test --no-cache --race .
 ```
 
-CI runs the same gates on Ubuntu, macOS, and Windows with official Lin `0.20.0`.
+CI runs the same gates on Ubuntu and Windows with official Lin `0.20.2`, plus an optional manual macOS workflow dispatch job.
 
 ### License
 

@@ -1,6 +1,6 @@
 [package]
 name = "dynload"
-version = "0.1.1"
+version = "0.1.2"
 lin = ">=0.20.0"
 entry = "src"
 description = "Cross-platform safe dynamic library loading foundation for Lin: candidate path resolution, Channel-serialized loader lock, atomic swap registry with process-lifetime handle retirement, and std.ffi dlopen/LoadLibraryA wrappers."

@@ -176,7 +176,7 @@ fun ConcurrentRegistryWorker(registry: SafeRegistry[ProbeState], id: I64, iters:
 
 @Test
 fun TestVersionAndErrorFormatting(t: ^testing.Test) {
-	t.Equal(VERSION, "0.1.0")
+	t.Equal(VERSION, "0.1.2")
 	let osName = HostOsName()
 	t.Assert(osName == "windows" || osName == "macos" || osName == "linux")
 
