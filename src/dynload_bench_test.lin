@@ -1,0 +1,87 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@When(BuildTarget.OS == .Windows)
+fun BenchHostLibraryPath() -> String {
+	"kernel32.dll"
+}
+
+@When(BuildTarget.OS == .MacOS)
+fun BenchHostLibraryPath() -> String {
+	"/usr/lib/libSystem.B.dylib"
+}
+
+@When(BuildTarget.OS != .Windows && BuildTarget.OS != .MacOS)
+fun BenchHostLibraryPath() -> String {
+	"libc.so.6"
+}
+
+@When(BuildTarget.OS == .Windows)
+fun BenchHostPrimarySymbolName() -> String {
+	"GetCurrentProcessId"
+}
+
+@When(BuildTarget.OS != .Windows)
+fun BenchHostPrimarySymbolName() -> String {
+	"strlen"
+}
+
+@Bench
+fun BenchResolveCandidatesDedup(b: ^testing.Bench) {
+	let defaults: List[String] = ["libfoo.so", "/env/first.so", "", "libbar.so", "libfoo.so", "/env/first.so"]
+	b.Iter(() => {
+		let resolved = ResolveCandidates("", "LIN_DYNLOAD_BENCH_UNSET_ENV", defaults)
+		b.Keep(resolved.Len())
+	})
+}
+
+@Bench
+fun BenchLoaderLockWith(b: ^testing.Bench) {
+	let lock = LoaderLock.New()
+	b.Iter(() => {
+		let value = lock.With(() => 41 + 1)
+		b.Keep(value)
+	})
+}
+
+@Bench
+fun BenchOpenSymCloseStackCString(b: ^testing.Bench) {
+	let lib = BenchHostLibraryPath()
+	let symbol = BenchHostPrimarySymbolName()
+	b.Iter(() => {
+		match Open(lib) {
+			.Ok(handle) => {
+				match Sym(handle, symbol) {
+					.Ok(sym) => b.Keep(sym.Address() as I64)
+					.Err(_) => b.Keep(-1)
+				}
+				Close(handle)
+			}
+			.Err(_) => b.Keep(-1)
+		}
+	})
+}
+
+@Bench
+fun BenchSafeRegistryCurrentSnapshot(b: ^testing.Bench) {
+	let registry = SafeRegistry[I64].New()
+	let lib = BenchHostLibraryPath()
+	let resolver: (DynHandle, String) -> I64 ! DynError = (handle, path) => {
+		_ = path
+		match Sym(handle, BenchHostPrimarySymbolName()) {
+			.Ok(sym) => .Ok(sym.Address() as I64)
+			.Err(err) => .Err(err)
+		}
+	}
+	match registry.LoadFrom(lib, resolver) {
+		.Ok(_) => {}
+		.Err(_) => return
+	}
+	b.Iter(() => {
+		match registry.Current() {
+			.Some(value) => b.Keep(value)
+			.None => b.Keep(-1)
+		}
+	})
+}
