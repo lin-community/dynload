@@ -14,13 +14,16 @@ fun win_get_proc_address(handle: *ffi.CVoid, name: *U8) -> ?*ffi.CVoid
 fun win_free_library(handle: *ffi.CVoid) -> I32
 
 fun PlatformOpen(path: String) -> ?*ffi.CVoid {
+	// SAFETY: cpath is NUL-terminated and live for the duration of LoadLibraryA.
 	WithCStringOp(path, (cpath) => unsafe win_load_library(cpath))
 }
 
 fun PlatformSym(raw: *ffi.CVoid, symbol: String) -> ?*ffi.CVoid {
+	// SAFETY: raw is a live HMODULE and cname is NUL-terminated for GetProcAddress.
 	WithCStringOp(symbol, (cname) => unsafe win_get_proc_address(raw, cname))
 }
 
 fun PlatformClose(raw: *ffi.CVoid) {
+	// SAFETY: raw is a valid HMODULE retired exclusively by the caller.
 	_ = unsafe win_free_library(raw)
 }

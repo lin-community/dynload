@@ -1,0 +1,16 @@
+import dynload
+
+pub fun Main() -> I64 {
+	let candidates = dynload.ResolveCandidates("", "DEMO_LIB_PATH", ["nonexistent_demo.dylib", "nonexistent_demo.so"])
+	Println("host=" + dynload.HostOsName() + " candidates=" + candidates.Len().ToString())
+	if candidates.Len() > 0 {
+		match dynload.Open(candidates[0]) {
+			.Ok(lib) => {
+				dynload.Close(lib)
+				Println("loaded library")
+			}
+			.Err(e) => Println("expected fallback error: " + e.ToString())
+		}
+	}
+	0
+}

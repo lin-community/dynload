@@ -227,12 +227,14 @@ fun WithCStringOp(s: String, op: (*U8) -> ?*ffi.CVoid) -> ?*ffi.CVoid {
 			i += 1
 		}
 		buf[n] = 0
+		// SAFETY: buf holds a NUL-terminated copy valid for the duration of op.
 		return unsafe { op(buf.AsPtr()) }
 	}
 	gCStringLock.With(() => {
 		match sffi.ToCString(s) {
 			.Some(p) => {
 				defer {
+					// SAFETY: p was allocated by this loader's C-string helper and is freed once.
 					unsafe alloc.Free(p)
 				}
 				op(p)

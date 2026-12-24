@@ -27,13 +27,16 @@ fun PlatformOpenFlags() -> I32 {
 
 fun PlatformOpen(path: String) -> ?*ffi.CVoid {
 	// macOS: RTLD_LAZY|RTLD_LOCAL (5); other Unix: RTLD_LAZY (1).
+	// SAFETY: cpath is NUL-terminated and live for the duration of dlopen.
 	WithCStringOp(path, (cpath) => unsafe unix_dlopen(cpath, PlatformOpenFlags()))
 }
 
 fun PlatformSym(raw: *ffi.CVoid, symbol: String) -> ?*ffi.CVoid {
+	// SAFETY: raw is a live handle and cname is NUL-terminated for the duration of dlsym.
 	WithCStringOp(symbol, (cname) => unsafe unix_dlsym(raw, cname))
 }
 
 fun PlatformClose(raw: *ffi.CVoid) {
+	// SAFETY: raw is a valid handle retired exclusively by the caller.
 	_ = unsafe unix_dlclose(raw)
 }

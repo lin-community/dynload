@@ -1,0 +1,51 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src`
+Cross-platform safe dynamic library loading foundation.
+- `pub const VERSION: String` — Package version.
+- `pub enum DynErrorKind { InvalidPath InvalidSymbol OpenFailed SymbolNotFound Closed NoCandidates }` — Classification of errors returned by the dynamic loader.
+- `pub fun DynErrorKind.ToString(self) -> String`
+- `pub struct DynError { pub kind: DynErrorKind pub message: String }` — Structured dynamic loader error with machine-readable kind and diagnostic message.
+- `pub fun DynError.New(kind: DynErrorKind, message: String) -> DynError` — Constructs an error with classification `kind` and diagnostic `message`.
+- `pub fun DynError.ToString(self) -> String`
+- `pub fun HostOsName() -> String` — Returns the normalized host OS identifier (`"windows"`, `"macos"`, or `"linux"`).
+- `pub fun ResolveCandidates(explicitPath: String, envVar: String, defaultNames: List[String]) -> List[String]` — Resolves ordered dynamic library candidate paths.
+- `pub fun CandidateLibraryPaths(explicitPath: String, envVar: String, names: List[String]) -> List[String]` — Compatibility helper returning the ordered search candidates for `explicitPath`,
+- `pub struct LoaderLock { /* private fields */ }` — Non-reentrant coroutine/thread mutex implemented as a seeded `Channel[Bool]` semaphore.
+- `pub fun LoaderLock.New() -> LoaderLock` — Creates a new unlocked loader lock with one seeded token.
+- `pub fun LoaderLock.Acquire(self)` — Acquires the lock, yielding to other coroutines until the token is available.
+- `pub fun LoaderLock.Release(self)` — Releases a previously acquired lock token.
+- `pub fun LoaderLock.With[R](self, f: Func()->R) -> R` — Acquires the lock, runs `f`, and releases the lock via `defer` on return or panic.
+- `pub struct DynHandle { /* private fields */ }` — Safe shared-ownership wrapper around a native library handle.
+- `pub fun DynHandle.IsClosed(self) -> Bool` — Returns `true` once `Close` has been called on this handle or any copy.
+- `pub fun DynHandle.IsValid(self) -> Bool` — Returns `true` while the handle is open and has a native library pointer.
+- `pub fun DynHandle.Raw(self) -> Option[*ffi.CVoid]` — Returns the raw native handle while open, or `.None` after `Close`.
+- `pub struct DynSymbol { /* private fields */ }` — Opaque resolved C symbol pointer with casting helpers for `core.ffi.CFunc`.
+- `pub fun DynSymbol.Raw(self) -> *ffi.CVoid` — Returns the raw `void*` symbol address.
+- `pub fun DynSymbol.Address(self) -> USize` — Returns the numeric address (useful for logging and non-zero checks).
+- `pub fun DynSymbol.AsFunc[F](self) -> ffi.CFunc[F]` — Casts the symbol to a typed C function pointer `ffi.CFunc[F]` (call inside `unsafe`).
+- `pub fun Open(path: String) -> Result[DynHandle,DynError]` — Opens a dynamic library at `path` (never an empty path; no implicit candidate search).
+- `pub fun Sym(handle: DynHandle, symbol: String) -> Result[DynSymbol,DynError]` — Resolves `symbol` from an open `handle`.
+- `pub fun Close(handle: DynHandle)` — Closes `handle`. Idempotent across all copies; subsequent `Sym`/`Raw` calls report `.Closed`.
+- `pub struct SafeRegistry[T] { /* private fields */ }` — Thread/coroutine-safe registry holding arbitrary caller state `T` for one loaded library.
+- `pub fun SafeRegistry.New() -> SafeRegistry[T]` — Creates an empty registry.
+- `pub fun SafeRegistry.LoadFrom(self, path: String, resolver: Func(DynHandle,String)->Result[T,DynError]) -> Result[T,DynError]` — Opens `path` as the only candidate, resolves state via `resolver`, then publishes it.
+- `pub fun SafeRegistry.LoadCandidates(self, candidates: List[String], resolver: Func(DynHandle,String)->Result[T,DynError]) -> Result[T,DynError]` — Iterates `candidates` in order. For each candidate: opens a fresh handle, calls `resolver`
+- `pub fun SafeRegistry.Current(self) -> Option[T]` — Returns a snapshot of the currently published state, or `.None` if never loaded.
+- `pub fun SafeRegistry.CurrentPath(self) -> String` — Returns the path of the currently published library, or `""` if never loaded.
+- `pub fun SafeRegistry.IsLoaded(self) -> Bool` — Returns `true` when a library state has been published.
+- `pub fun SafeRegistry.RetiredCount(self) -> I64` — Returns the number of replaced handles retired by successful swaps (never dlclosed).
+
